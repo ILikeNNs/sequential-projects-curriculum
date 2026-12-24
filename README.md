@@ -11,7 +11,7 @@ Each project is self-contained:
 - a **Python module** holding the reusable logic (data loading, features, models,
   training loops, metrics)
 - a **`data/`** folder with the dataset it uses
-- a **`requirements.txt`** with pinned dependencies (except project 6; see below)
+- a **`requirements.txt`** with pinned dependencies
 
 ## Projects
 
@@ -39,9 +39,9 @@ jupyter notebook
 Then open the project's `.ipynb` file. It imports the helper module next to it, so
 run Jupyter from inside the project folder.
 
-### PyTorch projects (4 and 5)
+### PyTorch projects (4, 5 and 6)
 
-Both notebooks run on CPU and choose the device automatically. For an NVIDIA GPU,
+These notebooks run on CPU and choose the device automatically. For an NVIDIA GPU,
 install a CUDA build of PyTorch **before** running `pip install -r requirements.txt`.
 Pick the build that matches your driver at <https://pytorch.org/get-started/locally/>,
 for example:
@@ -51,12 +51,6 @@ pip install torch --index-url https://download.pytorch.org/whl/cu130
 ```
 
 ### Project 6
-
-Project 6 has no `requirements.txt` yet. Install its dependencies directly:
-
-```bash
-pip install torch transformers peft sentence-transformers numpy pandas matplotlib
-```
 
 The first run downloads `distilgpt2`, `google/flan-t5-small` and a
 sentence-transformers embedding model from the Hugging Face Hub.
