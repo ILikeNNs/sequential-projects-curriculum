@@ -10,3 +10,4 @@ venv/
 !/README.md
 /1feature-based-forecasting-pipeline/README.md
 /2statistical-forecasting-comparison/README.md
+/3sequential-forecasting-foundations/README.md
