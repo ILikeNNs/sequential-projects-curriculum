@@ -10,7 +10,9 @@ target encoding), a temporal cross-validation backtest wrapper built on
 
 Every feature-generating function follows the same rule used throughout: a
 feature attached to row `t` may only depend on information available at or
-before `t`. Rolling/expanding statistics are always computed on a series
+before `t`. Forecasts are assumed to be made at the end of day `t`, so day
+`t`'s own values (lag 0) are known and allowed; anything from `t + 1` on is
+not. Rolling/expanding statistics are always computed on a series
 shifted by at least one step before the window is applied, and target
 encodings use only *past* target values relative to each row.
 """
@@ -48,6 +50,11 @@ def load_bike_sharing(path: str) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def add_lag_features(df: pd.DataFrame, target_col: str, lags: list[int]) -> pd.DataFrame:
+    """Add `<target_col>_lag_<k>` for each `k` in `lags`. Lag 0 is the row's own
+    value: safe when the prediction target lies at least one step ahead.
+    """
+    if any(lag < 0 for lag in lags):
+        raise ValueError("negative lags would use future values")
     df = df.copy()
     for lag in lags:
         df[f"{target_col}_lag_{lag}"] = df[target_col].shift(lag)
@@ -56,7 +63,7 @@ def add_lag_features(df: pd.DataFrame, target_col: str, lags: list[int]) -> pd.D
 
 def add_rolling_features(df: pd.DataFrame, target_col: str, windows: list[int]) -> pd.DataFrame:
     df = df.copy()
-    base = df[target_col].shift(1)  # never include the current row in its own window
+    base = df[target_col].shift(1)  # window ends the day before; the row's own value is lag 0
     for window in windows:
         df[f"{target_col}_roll_mean_{window}"] = base.rolling(window).mean()
         df[f"{target_col}_roll_std_{window}"] = base.rolling(window).std()
