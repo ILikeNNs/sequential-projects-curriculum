@@ -14,13 +14,17 @@ of them.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
 from sklearn.metrics import mean_absolute_error, mean_squared_error, mean_absolute_percentage_error
 from sklearn.model_selection import TimeSeriesSplit
+from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.stats.stattools import durbin_watson
-from statsmodels.tsa.stattools import acf, adfuller, kpss, pacf, q_stat
+from statsmodels.tools.sm_exceptions import InterpolationWarning
+from statsmodels.tsa.stattools import adfuller, kpss
 
 
 # ---------------------------------------------------------------------------
@@ -67,17 +71,27 @@ def stationarity_report(series: pd.Series) -> pd.DataFrame:
       supports non-stationarity.
 
     Running both is standard practice because they test opposite null
-    hypotheses and can disagree in informative ways (e.g. "trend-stationary"
-    series can reject both nulls' complements simultaneously).
+    hypotheses, so they can disagree in informative ways. If neither null is
+    rejected, the data are not informative enough to decide. If both are
+    rejected, the series fits neither description well (e.g. because of a
+    structural break).
+
+    The KPSS p-value comes from a lookup table covering only 0.01 to 0.10, so
+    a value at either end is a bound, not an exact number; ``p_value_note``
+    says so when that happens.
 
     Returns
     -------
     pd.DataFrame
-        One row per test with statistic, p-value, and a plain-language verdict.
+        One row per test with statistic, p-value, a note when the p-value is
+        only a bound, and a plain-language verdict.
     """
     adf_stat, adf_p, *_ = adfuller(series.dropna(), autolag="AIC")
-    with np.errstate(all="ignore"):
+    with warnings.catch_warnings():
+        # raised when the p-value is outside the lookup table; reported in p_value_note
+        warnings.simplefilter("ignore", InterpolationWarning)
         kpss_stat, kpss_p, *_ = kpss(series.dropna(), regression="c", nlags="auto")
+    kpss_note = "or less" if kpss_p <= 0.01 else "or more" if kpss_p >= 0.10 else ""
 
     return pd.DataFrame(
         [
@@ -85,12 +99,14 @@ def stationarity_report(series: pd.Series) -> pd.DataFrame:
                 "test": "ADF (H0: unit root / non-stationary)",
                 "statistic": adf_stat,
                 "p_value": adf_p,
+                "p_value_note": "",
                 "verdict": "stationary" if adf_p < 0.05 else "non-stationary",
             },
             {
                 "test": "KPSS (H0: stationary)",
                 "statistic": kpss_stat,
                 "p_value": kpss_p,
+                "p_value_note": kpss_note,
                 "verdict": "stationary" if kpss_p >= 0.05 else "non-stationary",
             },
         ]
@@ -111,14 +127,17 @@ def boxcox_transform(series: pd.Series) -> tuple[pd.Series, float]:
 # Residual diagnostics (off-the-shelf: statsmodels)
 # ---------------------------------------------------------------------------
 
-def residual_diagnostics(residuals: np.ndarray, lags: int = 20) -> dict:
+def residual_diagnostics(residuals: np.ndarray, lags: int = 20, n_arma_params: int = 0) -> dict:
     """Summarize residual autocorrelation diagnostics for a fitted model.
 
-    - **Ljung-Box test** (via ``statsmodels.tsa.stattools.q_stat`` on the
-      residual ACF): tests whether a batch of autocorrelations is jointly
-      significantly different from zero. Null hypothesis: residuals are
-      white noise (no leftover autocorrelation). A well-specified model
+    - **Ljung-Box test** (``statsmodels.stats.diagnostic.acorr_ljungbox``):
+      tests whether a batch of autocorrelations is jointly significantly
+      different from zero. Null hypothesis: residuals are white noise (no
+      leftover autocorrelation). A well-specified model
       should *fail to reject* this null, i.e. have a large p-value.
+      For ARIMA-type models pass ``n_arma_params`` (p + q + P + Q): fitting
+      those terms already removes some autocorrelation, and without the
+      correction the test is too lenient.
     - **Durbin-Watson statistic** (``statsmodels.stats.stattools.durbin_watson``):
       close to 2.0 indicates no first-order autocorrelation in the
       residuals; notably below 2 indicates positive autocorrelation
@@ -126,13 +145,13 @@ def residual_diagnostics(residuals: np.ndarray, lags: int = 20) -> dict:
     """
     residuals = np.asarray(residuals)
     residuals = residuals[~np.isnan(residuals)]
-    acf_vals = acf(residuals, nlags=lags, fft=True)[1:]
-    lb_stat, lb_p = q_stat(acf_vals, len(residuals))
+    ljung_box = acorr_ljungbox(residuals, lags=[lags], model_df=n_arma_params).iloc[0]
+    lb_stat, lb_p = ljung_box["lb_stat"], ljung_box["lb_pvalue"]
     dw = durbin_watson(residuals)
     return {
-        "ljung_box_stat": float(lb_stat[-1]),
-        "ljung_box_p": float(lb_p[-1]),
-        "ljung_box_verdict": "white noise (good)" if lb_p[-1] >= 0.05 else "residual autocorrelation remains",
+        "ljung_box_stat": float(lb_stat),
+        "ljung_box_p": float(lb_p),
+        "ljung_box_verdict": "white noise (good)" if lb_p >= 0.05 else "residual autocorrelation remains",
         "durbin_watson": float(dw),
     }
 
@@ -171,7 +190,9 @@ def backtest_forecaster(series: pd.Series, fit_predict_fn, n_splits: int, test_s
     for fold_id, (train_idx, test_idx) in enumerate(splitter.split(series)):
         train_series = series.iloc[train_idx]
         y_true = series.iloc[test_idx]
-        y_pred = fit_predict_fn(train_series, len(test_idx))
+        y_pred = np.asarray(fit_predict_fn(train_series, len(test_idx)))
+        if y_pred.shape != (len(test_idx),):
+            raise ValueError(f"expected {len(test_idx)} forecasts in fold {fold_id}, got shape {y_pred.shape}")
         for step, (ts, true_val, pred_val) in enumerate(zip(y_true.index, y_true.values, y_pred), start=1):
             rows.append(
                 {
@@ -208,7 +229,11 @@ def mase(y_true: np.ndarray, y_pred: np.ndarray, y_train: np.ndarray, seasonalit
 
 
 def evaluate_backtest(backtest_df: pd.DataFrame, y_train_for_scale: np.ndarray, seasonality: int = 12) -> dict:
-    """Aggregate metrics over an entire backtest result table (all folds/steps pooled)."""
+    """Aggregate metrics over an entire backtest result table (all folds/steps pooled).
+
+    ``y_train_for_scale`` sets the MASE scale. Pass only observations from
+    before the first test fold, so the scale does not depend on test data.
+    """
     y_true = backtest_df["y_true"].values
     y_pred = backtest_df["y_pred"].values
     return {
