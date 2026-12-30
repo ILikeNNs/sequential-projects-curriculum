@@ -177,7 +177,9 @@ def build_direct_frame(df: pd.DataFrame, feature_cols: list[str], target_col: st
 # Temporal cross-validation backtest (off-the-shelf split generator: sklearn TimeSeriesSplit)
 # ---------------------------------------------------------------------------
 
-def backtest_direct_model(frame: pd.DataFrame, model_factory, n_splits: int, test_size: int) -> pd.DataFrame:
+def backtest_direct_model(
+    frame: pd.DataFrame, model_factory, n_splits: int, test_size: int, horizon: int
+) -> pd.DataFrame:
     """Walk-forward backtest of a direct-forecasting regressor.
 
     `model_factory()` must return a fresh, unfitted sklearn-compatible
@@ -185,10 +187,15 @@ def backtest_direct_model(frame: pd.DataFrame, model_factory, n_splits: int, tes
     of `frame` (all columns except `target`) and evaluated on that fold's
     held-out rows, using `sklearn.model_selection.TimeSeriesSplit` to
     generate expanding-window, chronologically ordered folds.
+
+    `horizon` must be the one `frame` was built with. The target of row `t`
+    is only observed at `t + horizon`, so the last `horizon - 1` rows before
+    each test block are left out of training: their targets would not be
+    known yet when the block's first forecast is made.
     """
     X = frame.drop(columns="target")
     y = frame["target"]
-    splitter = TimeSeriesSplit(n_splits=n_splits, test_size=test_size)
+    splitter = TimeSeriesSplit(n_splits=n_splits, test_size=test_size, gap=horizon - 1)
 
     rows = []
     for fold_id, (train_idx, test_idx) in enumerate(splitter.split(frame)):
