@@ -347,6 +347,10 @@ def mase(y_true: np.ndarray, y_pred: np.ndarray, y_train: np.ndarray, seasonalit
 
 
 def evaluate(y_true: np.ndarray, y_pred: np.ndarray, y_train_for_scale: np.ndarray, seasonality: int = 7) -> dict:
+    """All metrics at once. `y_train_for_scale` sets the MASE scale: pass only
+    observations known by the first forecast date, so the scale does not
+    depend on test data.
+    """
     return {
         "MAE": mean_absolute_error(y_true, y_pred),
         "RMSE": mean_squared_error(y_true, y_pred) ** 0.5,
