@@ -202,56 +202,96 @@ def backtest_direct_model(frame: pd.DataFrame, model_factory, n_splits: int, tes
     return pd.DataFrame(rows)
 
 
-def backtest_recursive_model(
-    df: pd.DataFrame, feature_builder, model_factory, target_col: str, n_splits: int, horizon: int
+def make_forecast_origins(index: pd.DatetimeIndex, n_origins: int, spacing: int, max_horizon: int) -> pd.DatetimeIndex:
+    """Forecast origins (last observed day before a forecast starts), `spacing`
+    days apart, ending at the last date that still has `max_horizon` observed
+    days after it. Pick a `spacing` that is not a multiple of the seasonal
+    period, otherwise every step ahead always lands on the same weekday.
+    """
+    last = len(index) - 1 - max_horizon
+    positions = [last - i * spacing for i in range(n_origins)][::-1]
+    if positions[0] < 0:
+        raise ValueError("not enough history for the requested origins")
+    return index[positions]
+
+
+def backtest_direct_at_origins(
+    df: pd.DataFrame, feature_cols: list[str], model_factory, target_col: str, origins: pd.DatetimeIndex, horizon: int
 ) -> pd.DataFrame:
-    """Walk-forward backtest of a *recursive* 1-step forecaster rolled out
-    `horizon` steps ahead.
+    """Backtest a direct `horizon`-step model from explicit forecast origins.
+
+    At each origin the model is fit only on rows whose *target* was already
+    observed by then (row date + horizon <= origin), then makes one forecast
+    from the origin's own features.
+    """
+    frame = build_direct_frame(df, feature_cols, target_col, horizon)
+    X, y = frame.drop(columns="target"), frame["target"]
+    rows = []
+    for origin in origins:
+        known = frame.index <= origin - pd.Timedelta(days=horizon)
+        model = model_factory()
+        model.fit(X[known], y[known])
+        rows.append({
+            "origin": origin, "step": horizon, "date": origin + pd.Timedelta(days=horizon),
+            "y_true": y.loc[origin], "y_pred": model.predict(X.loc[[origin]])[0],
+        })
+    return pd.DataFrame(rows)
+
+
+def backtest_recursive_model(
+    df: pd.DataFrame,
+    feature_builder,
+    model_factory,
+    target_col: str,
+    origins: pd.DatetimeIndex,
+    horizon: int,
+    carry_forward_cols: list[str],
+) -> pd.DataFrame:
+    """Backtest a *recursive* 1-step forecaster rolled out `horizon` steps
+    ahead from each forecast origin.
 
     `feature_builder(history_df)` must return a 1-step-ahead supervised
     frame (same feature set every step) built only from `history_df`. At
-    each backtest fold, a single 1-step model is fit once on the training
-    history; forecasting then proceeds by predicting step 1, appending that
-    prediction as if it were the observed value, rebuilding features on the
-    extended history, predicting step 2, and so on -- exactly how a
-    recursive multi-step forecast is produced in production when no
-    genuine future target values are available.
+    each origin, a single 1-step model is fit once on the history up to and
+    including the origin; forecasting then proceeds by predicting step 1,
+    appending that prediction as if it were the observed value, rebuilding
+    features on the extended history, predicting step 2, and so on.
+
+    `carry_forward_cols` are inputs that cannot be known ahead of time (e.g.
+    weather): in the simulated future they are held at their value on the
+    origin day. Any other raw column the builder reads is taken from `df`
+    and must be known in advance (e.g. the holiday calendar).
     """
-    splitter = TimeSeriesSplit(n_splits=n_splits, test_size=horizon)
     rows = []
-    for fold_id, (train_idx, test_idx) in enumerate(splitter.split(df)):
-        train_history = df.iloc[train_idx].copy()
+    for origin in origins:
+        history = df.loc[:origin].copy()
 
         # dropna: lag/rolling warm-up rows and the final shift(-1) row (whose
-        # 1-step-ahead target falls outside train_history) are expected and
-        # must be excluded from training; the per-step prediction call below
+        # 1-step-ahead target falls outside history) are expected and must be
+        # excluded from training; the per-step prediction call below
         # deliberately keeps its last row even though its target is NaN.
-        one_step_frame = feature_builder(train_history).dropna()
-        X_train = one_step_frame.drop(columns="target")
-        y_train = one_step_frame["target"]
+        one_step_frame = feature_builder(history).dropna()
         model = model_factory()
-        model.fit(X_train, y_train)
+        model.fit(one_step_frame.drop(columns="target"), one_step_frame["target"])
 
-        rolling_history = train_history.copy()
-        test_dates = df.index[test_idx]
-        for step, date in enumerate(test_dates, start=1):
-            true_val = df.loc[date, target_col]
-            # extend history with a placeholder row for `date`, whose target
-            # value is not yet known -- feature_builder must be able to
-            # build this row's features from rolling_history alone.
-            candidate = pd.concat([rolling_history, df.loc[[date]]])
-            step_frame = feature_builder(candidate)
-            x_next = step_frame.drop(columns="target").iloc[[-1]]
+        last_known = {col: df.loc[origin, col] for col in carry_forward_cols}
+        for step in range(1, horizon + 1):
+            date = origin + pd.Timedelta(days=step)
+            # the 1-step model maps features at row t to the target at t+1, so
+            # the forecast for `date` comes from the last row of history (the
+            # day before `date`), not from a row for `date` itself.
+            x_next = feature_builder(history).drop(columns="target").iloc[[-1]]
             pred_val = model.predict(x_next)[0]
-
-            rows.append({"fold": fold_id, "step_in_fold": step, "date": date, "y_true": true_val, "y_pred": pred_val})
+            rows.append({
+                "origin": origin, "step": step, "date": date,
+                "y_true": df.loc[date, target_col], "y_pred": pred_val,
+            })
 
             # append the *prediction* (not the true value) to history before
             # generating features for the next step -- this is what makes
             # the forecast recursive rather than a sequence of 1-step oracle forecasts.
-            next_row = df.loc[[date]].copy()
-            next_row[target_col] = pred_val
-            rolling_history = pd.concat([rolling_history, next_row])
+            next_row = df.loc[[date]].assign(**{target_col: pred_val, **last_known})
+            history = pd.concat([history, next_row])
     return pd.DataFrame(rows)
 
 
