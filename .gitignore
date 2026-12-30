@@ -8,3 +8,5 @@ venv/
 /*.md
 /*.csv
 !/README.md
+/1feature-based-forecasting-pipeline/README.md
+/2statistical-forecasting-comparison/README.md
