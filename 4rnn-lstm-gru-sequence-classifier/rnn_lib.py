@@ -109,7 +109,9 @@ class Vocabulary:
 
 class SentenceDataset(Dataset):
     def __init__(self, texts: list[str], labels: list[int], vocab: Vocabulary, max_len: int = 40):
-        self.encoded = [vocab.encode(tokenize(t))[:max_len] for t in texts]
+        # a text with no recognizable tokens becomes a single <unk>, because
+        # `pack_padded_sequence` does not accept empty sequences
+        self.encoded = [vocab.encode(tokenize(t))[:max_len] or [UNK_IDX] for t in texts]
         self.labels = labels
 
     def __len__(self) -> int:
@@ -125,10 +127,9 @@ def collate_batch(batch):
     max length. Returns the padded ids, the true (pre-padding) length of
     each sequence, and the labels. `lengths` is what every model below uses
     to mask out (custom RNN) or skip entirely (packed LSTM/GRU) the padded
-    positions, and sequences are sorted longest-first because
-    `pack_padded_sequence` requires it.
+    positions. The order of the examples is kept, so predictions from an
+    unshuffled loader line up with the dataset.
     """
-    batch = sorted(batch, key=lambda x: x[1], reverse=True)
     ids, lengths, labels = zip(*batch)
     padded = nn.utils.rnn.pad_sequence(ids, batch_first=True, padding_value=PAD_IDX)
     return padded, torch.tensor(lengths, dtype=torch.long), torch.stack(labels)
@@ -215,7 +216,7 @@ class _PackedRecurrentClassifier(nn.Module):
 
     def forward(self, ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         embedded = self.embedding(ids)
-        packed = pack_padded_sequence(embedded, lengths.cpu(), batch_first=True, enforce_sorted=True)
+        packed = pack_padded_sequence(embedded, lengths.cpu(), batch_first=True, enforce_sorted=False)
         _, h_n = self._run_rnn(packed)
         h_final = h_n[-1]  # last layer's final hidden state, shape (batch, hidden_size)
         return self.classifier(h_final).squeeze(-1)
@@ -247,46 +248,72 @@ class GRUClassifier(_PackedRecurrentClassifier):
 def run_epoch(model, loader, criterion, device, optimizer=None) -> dict:
     """One pass over `loader`. If `optimizer` is given, trains (backward +
     step); otherwise runs in eval mode with no gradient tracking. Returns
-    the average loss and the mean gradient norm of the model's first
-    recurrent weight matrix (0 in eval mode) -- tracked so training curves
-    can show *why* LSTM/GRU are easier to train than the vanilla RNN, not
-    just that their final accuracy is higher.
+    the loss averaged over examples (`criterion` must average within a
+    batch) and, when training, the average `first_token_gradient_ratio`
+    over batches, which shows how much learning signal reaches the start of
+    a sentence.
     """
     is_train = optimizer is not None
     model.train(is_train)
-    total_loss, n_batches, grad_norm_sum = 0.0, 0, 0.0
+    total_loss, n_examples, ratios = 0.0, 0, []
 
     for ids, lengths, labels in loader:
         ids, lengths, labels = ids.to(device), lengths.to(device), labels.to(device)
         with torch.set_grad_enabled(is_train):
-            logits = model(ids, lengths)
-            loss = criterion(logits, labels)
             if is_train:
                 optimizer.zero_grad()
-                loss.backward()
-                grad_norm_sum += first_layer_grad_norm(model)
+                loss, ratio = backward_with_gradient_ratio(model, ids, lengths, labels, criterion)
+                ratios.append(ratio)
                 optimizer.step()
-        total_loss += loss.item()
-        n_batches += 1
+            else:
+                loss = criterion(model(ids, lengths), labels)
+        total_loss += loss.item() * len(labels)
+        n_examples += len(labels)
 
-    return {"loss": total_loss / n_batches, "grad_norm": grad_norm_sum / n_batches if is_train else 0.0}
+    return {"loss": total_loss / n_examples, "grad_ratio": float(np.nanmean(ratios)) if ratios else float("nan")}
 
 
-def first_layer_grad_norm(model: nn.Module) -> float:
-    """L2 norm of the gradient on the model's embedding weight -- a proxy
-    for how much learning signal reached the *start* of the sequence after
-    backpropagating through every timestep. A vanilla RNN's tendency for
-    this to shrink towards zero on longer sequences is the empirical face
-    of the vanishing-gradient problem.
+def backward_with_gradient_ratio(model, ids, lengths, labels, criterion) -> tuple[torch.Tensor, float]:
+    """Forward and backward pass that also returns `first_token_gradient_ratio`.
+    Gradients accumulate on the model's parameters as usual.
     """
-    grad = model.embedding.weight.grad
-    if grad is None:
-        return 0.0
-    return float(grad.norm().item())
+    captured = []
+
+    def keep_grad(_module, _inputs, output):
+        output.retain_grad()
+        captured.append(output)
+
+    handle = model.embedding.register_forward_hook(keep_grad)
+    try:
+        loss = criterion(model(ids, lengths), labels)
+    finally:
+        handle.remove()
+    loss.backward()
+    return loss.detach(), first_token_gradient_ratio(captured[0].grad, lengths)
+
+
+def first_token_gradient_ratio(embedded_grad: torch.Tensor, lengths: torch.Tensor, min_len: int = 5) -> float:
+    """How much of the learning signal survives the trip back to the first
+    token: the gradient norm at each sequence's first token divided by the
+    norm at its last token (median over sequences of at least `min_len`
+    tokens; NaN if there are none).
+
+    The gradient has to travel back through every timestep to reach the first
+    token, so a ratio shrinking towards zero as sequences get longer *is* the
+    vanishing-gradient problem. The gradient of the embedding weights would
+    not show this: it sums over all tokens, and the last ones dominate.
+    """
+    norms = embedded_grad.norm(dim=2)
+    last = norms.gather(1, (lengths.to(norms.device) - 1).unsqueeze(1)).squeeze(1)
+    keep = (lengths.to(norms.device) >= min_len) & (last > 0)
+    if not keep.any():
+        return float("nan")
+    return float((norms[keep, 0] / last[keep]).median().item())
 
 
 @torch.no_grad()
 def collect_predictions(model, loader, device) -> tuple[np.ndarray, np.ndarray]:
+    """Predicted probabilities and true labels, in the loader's order."""
     model.eval()
     all_probs, all_labels = [], []
     for ids, lengths, labels in loader:
