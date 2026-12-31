@@ -14,3 +14,4 @@ venv/
 /4rnn-lstm-gru-sequence-classifier/README.md
 /5mini-transformer-language-model/README.md
 /6hf-lora-finetuning-and-rag/README.md
+/7deep-forecasting-benchmark/README.md
