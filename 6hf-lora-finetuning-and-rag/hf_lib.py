@@ -86,11 +86,13 @@ def build_lora_causal_lm(base_model_name: str, r: int = 8, alpha: int = 16, drop
     distinct `q_proj`/`k_proj`/`v_proj` linear layers the way many newer
     architectures do). Every other parameter in the base model is frozen;
     only the small low-rank LoRA matrices injected into `c_attn` are trained.
+    `fan_in_fan_out=True` tells `peft` that GPT-2 stores this projection as a
+    `Conv1D`, whose weight matrix is transposed compared with a linear layer.
     """
     base_model = AutoModelForCausalLM.from_pretrained(base_model_name)
     lora_config = LoraConfig(
         r=r, lora_alpha=alpha, lora_dropout=dropout, bias="none",
-        target_modules=["c_attn"], task_type="CAUSAL_LM",
+        target_modules=["c_attn"], fan_in_fan_out=True, task_type="CAUSAL_LM",
     )
     model = get_peft_model(base_model, lora_config)
     return model
@@ -108,6 +110,8 @@ def trainable_param_summary(model) -> dict:
 
 @torch.no_grad()
 def compute_perplexity(model, blocks: list[list[int]], device, batch_size: int = 8) -> float:
+    if not blocks:
+        raise ValueError("no blocks to evaluate: the text is shorter than one block")
     model.eval()
     total_loss, total_tokens = 0.0, 0
     for i in range(0, len(blocks), batch_size):
@@ -130,11 +134,17 @@ def compute_perplexity(model, blocks: list[list[int]], device, batch_size: int =
 
 def decode_with_strategies(model, tokenizer, prompt: str, device, max_new_tokens: int = 60) -> dict[str, str]:
     """Generate the same prompt's continuation under several standard
-    decoding strategies, returning {strategy_name: generated_text}."""
+    decoding strategies, returning {strategy_name: generated_text}.
+
+    Beam search is run both plain and with repeated word pairs forbidden
+    (`no_repeat_ngram_size=2`), because that rule alone removes the repetition
+    that `distinct_n` measures."""
+    model.eval()  # dropout would make even greedy decoding random
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
     strategies = {
         "greedy": dict(do_sample=False, num_beams=1),
-        "beam_search (beams=4)": dict(do_sample=False, num_beams=4, no_repeat_ngram_size=2),
+        "beam_search (beams=4)": dict(do_sample=False, num_beams=4),
+        "beam_search (beams=4, no repeats)": dict(do_sample=False, num_beams=4, no_repeat_ngram_size=2),
         "top_k (k=50, temp=1.0)": dict(do_sample=True, top_k=50, temperature=1.0),
         "top_p (p=0.9, temp=1.0)": dict(do_sample=True, top_p=0.9, top_k=0, temperature=1.0),
         "top_p (p=0.9, temp=0.6)": dict(do_sample=True, top_p=0.9, top_k=0, temperature=0.6),
@@ -153,13 +163,12 @@ def decode_with_strategies(model, tokenizer, prompt: str, device, max_new_tokens
 def distinct_n(text: str, n: int) -> float:
     """Distinct-n: the fraction of n-grams in `text` that are unique -- a
     standard, simple proxy for how repetitive vs. diverse a piece of
-    generated text is (higher = less repetitive)."""
+    generated text is (higher = less repetitive). NaN if the text has fewer
+    than `n` words, since there is nothing to measure."""
     tokens = text.split()
     if len(tokens) < n:
-        return 0.0
+        return float("nan")
     ngrams = [tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)]
-    if not ngrams:
-        return 0.0
     return len(set(ngrams)) / len(ngrams)
 
 
@@ -171,15 +180,15 @@ def chunk_for_retrieval(text: str, chunk_size_words: int = 120, overlap_words: i
     """Split text into overlapping, word-count-based passages suitable for
     embedding and retrieval. Overlap avoids a fact landing awkwardly split
     right across a chunk boundary in every single chunk that contains it.
+    Every word ends up in at least one passage; the last one may be shorter.
     """
+    if not 0 <= overlap_words < chunk_size_words:
+        raise ValueError(f"overlap_words must be between 0 and {chunk_size_words - 1}, got {overlap_words}")
     words = text.split()
     step = chunk_size_words - overlap_words
     chunks = []
     for start in range(0, len(words), step):
-        chunk_words = words[start : start + chunk_size_words]
-        if len(chunk_words) < 20:  # drop tiny trailing fragments
-            continue
-        chunks.append(" ".join(chunk_words))
+        chunks.append(" ".join(words[start : start + chunk_size_words]))
         if start + chunk_size_words >= len(words):
             break
     return chunks
@@ -196,9 +205,23 @@ def retrieve(query: str, embedder, passage_embeddings: np.ndarray, passages: lis
     return [(passages[i], float(scores[i])) for i in top_idx]
 
 
-def build_rag_prompt(question: str, retrieved: list[tuple[str, float]]) -> str:
-    context = "\n\n".join(passage for passage, _score in retrieved)
-    return f"Context: {context}\n\nQuestion: {question}\n\nAnswer:"
+def build_rag_prompt(question: str, retrieved: list[tuple[str, float]], tokenizer=None, max_tokens: int = 512) -> str:
+    """Put the retrieved passages and the question into one prompt.
+
+    If a `tokenizer` is given, the prompt is kept within `max_tokens` by
+    shortening the end of the context (the lowest-ranked passage). Leaving
+    this to the tokenizer's own truncation would cut the end of the prompt
+    instead, which is where the question is.
+    """
+    def prompt_with(context: str) -> str:
+        return f"Context: {context}\n\nQuestion: {question}\n\nAnswer:"
+
+    words = "\n\n".join(passage for passage, _score in retrieved).split(" ")
+    if tokenizer is not None:
+        while words and (excess := len(tokenizer(prompt_with(" ".join(words)))["input_ids"]) - max_tokens) > 0:
+            # words average well under 3 tokens, so this closes in on the limit without overshooting
+            del words[-max(1, excess // 3):]
+    return prompt_with(" ".join(words))
 
 
 @torch.no_grad()
@@ -214,7 +237,7 @@ def answer_question(seq2seq_model, seq2seq_tokenizer, question: str, device,
     """
     if use_retrieval:
         retrieved = retrieve(question, embedder, passage_embeddings, passages, top_k=top_k)
-        prompt = build_rag_prompt(question, retrieved)
+        prompt = build_rag_prompt(question, retrieved, tokenizer=seq2seq_tokenizer, max_tokens=512)
     else:
         retrieved = []
         prompt = f"Question: {question}\n\nAnswer:"
