@@ -231,7 +231,11 @@ def padding_mask_from_lengths(lengths: torch.Tensor, max_len: int) -> torch.Tens
     """Boolean mask, shape (batch, 1, 1, max_len): True at real-token
     positions, False at padding -- broadcasts over the query dimension so
     every query position is blocked from attending to *key* padding.
+    Every sequence needs at least one real token: with nothing to attend to,
+    the softmax would return NaN.
     """
+    if (lengths < 1).any():
+        raise ValueError("every sequence must contain at least one token")
     device = lengths.device
     positions = torch.arange(max_len, device=device).unsqueeze(0)
     mask = positions < lengths.unsqueeze(1)
@@ -337,6 +341,9 @@ class Seq2SeqTransformer(nn.Module):
         self.decoder_blocks = nn.ModuleList(
             [DecoderBlock(d_model, num_heads, d_ff, dropout, use_cross_attn=True) for _ in range(num_layers)]
         )
+        # pre-norm blocks leave their output unnormalized, so both stacks need a
+        # final LayerNorm: the encoder's output feeds every cross-attention layer
+        self.encoder_norm = nn.LayerNorm(d_model)
         self.final_norm = nn.LayerNorm(d_model)
         self.output_proj = nn.Linear(d_model, vocab_size, bias=False)
         self.output_proj.weight = self.embedding.weight
@@ -348,7 +355,7 @@ class Seq2SeqTransformer(nn.Module):
         x = self.dropout(self.pos_encoding(x))
         for block in self.encoder_blocks:
             x = block(x, src_mask=src_mask)
-        return x
+        return self.encoder_norm(x)
 
     def decode(self, tgt_ids: torch.Tensor, encoder_output: torch.Tensor,
                tgt_causal_mask: torch.Tensor, cross_mask: torch.Tensor) -> torch.Tensor:
@@ -364,7 +371,9 @@ class Seq2SeqTransformer(nn.Module):
         encoder_output = self.encode(src_ids, src_mask=src_pad_mask)
 
         tgt_len = tgt_ids.size(1)
-        tgt_mask = causal_mask(tgt_len, device=tgt_ids.device)  # target is never padded in this toy task
+        # targets may be padded at the end: the causal mask already keeps real
+        # positions from seeing that padding, and the loss ignores it
+        tgt_mask = causal_mask(tgt_len, device=tgt_ids.device)
         return self.decode(tgt_ids, encoder_output, tgt_causal_mask=tgt_mask, cross_mask=src_pad_mask)
 
 
@@ -400,8 +409,9 @@ def generate_seq2seq(model: Seq2SeqTransformer, src_ids: list[int],
 # ---------------------------------------------------------------------------
 
 def train_lm_epoch(model: MiniGPT, loader, optimizer, device) -> float:
+    """One pass over `loader`; returns the loss averaged over all tokens."""
     model.train()
-    total_loss, n = 0.0, 0
+    total_loss, n_tokens = 0.0, 0
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         logits = model(x)
@@ -410,27 +420,29 @@ def train_lm_epoch(model: MiniGPT, loader, optimizer, device) -> float:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        total_loss += loss.item()
-        n += 1
-    return total_loss / n
+        total_loss += loss.item() * y.numel()
+        n_tokens += y.numel()
+    return total_loss / n_tokens
 
 
 @torch.no_grad()
 def evaluate_lm(model: MiniGPT, loader, device) -> float:
+    """Loss averaged over all tokens, without training."""
     model.eval()
-    total_loss, n = 0.0, 0
+    total_loss, n_tokens = 0.0, 0
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         logits = model(x)
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-        total_loss += loss.item()
-        n += 1
-    return total_loss / n
+        total_loss += loss.item() * y.numel()
+        n_tokens += y.numel()
+    return total_loss / n_tokens
 
 
 def train_seq2seq_epoch(model: Seq2SeqTransformer, loader, optimizer, device, src_max_len: int, pad_idx: int) -> float:
+    """One pass over `loader`; returns the loss averaged over all non-padding tokens."""
     model.train()
-    total_loss, n = 0.0, 0
+    total_loss, n_tokens = 0.0, 0
     for src, src_len, tgt_in, tgt_out in loader:
         src, src_len, tgt_in, tgt_out = src.to(device), src_len.to(device), tgt_in.to(device), tgt_out.to(device)
         logits = model(src, src_len, tgt_in, src_max_len=src_max_len)
@@ -439,19 +451,22 @@ def train_seq2seq_epoch(model: Seq2SeqTransformer, loader, optimizer, device, sr
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        total_loss += loss.item()
-        n += 1
-    return total_loss / n
+        n_real = (tgt_out != pad_idx).sum().item()
+        total_loss += loss.item() * n_real
+        n_tokens += n_real
+    return total_loss / n_tokens
 
 
 @torch.no_grad()
 def evaluate_seq2seq(model: Seq2SeqTransformer, loader, device, src_max_len: int, pad_idx: int) -> float:
+    """Loss averaged over all non-padding tokens, without training."""
     model.eval()
-    total_loss, n = 0.0, 0
+    total_loss, n_tokens = 0.0, 0
     for src, src_len, tgt_in, tgt_out in loader:
         src, src_len, tgt_in, tgt_out = src.to(device), src_len.to(device), tgt_in.to(device), tgt_out.to(device)
         logits = model(src, src_len, tgt_in, src_max_len=src_max_len)
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt_out.reshape(-1), ignore_index=pad_idx)
-        total_loss += loss.item()
-        n += 1
-    return total_loss / n
+        n_real = (tgt_out != pad_idx).sum().item()
+        total_loss += loss.item() * n_real
+        n_tokens += n_real
+    return total_loss / n_tokens
