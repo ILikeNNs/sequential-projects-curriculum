@@ -59,7 +59,7 @@ sentence-transformers embedding model from the Hugging Face Hub.
 
 ### Project 7
 
-The benchmark trains seven forecasters and takes about 15 minutes end to end on a
+The benchmark trains seven forecasters and takes about 30 minutes end to end on a
 laptop CPU, so no GPU is required.
 
 ## Datasets

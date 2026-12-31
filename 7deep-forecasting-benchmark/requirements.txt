@@ -1,7 +1,7 @@
 # Install torch first, then the rest:
 #   pip install -r requirements.txt
 #
-# The notebook is sized to run on a laptop CPU (about 15 minutes end to end;
+# The notebook is sized to run on a laptop CPU (about 30 minutes end to end;
 # device is selected automatically). To use an NVIDIA GPU instead, install a
 # CUDA build before the line below, e.g.:
 #   pip install torch --index-url https://download.pytorch.org/whl/cu130

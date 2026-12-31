@@ -6,8 +6,8 @@ data loading with an explicit missingness policy, rolling-origin window
 construction, a statistical baseline (seasonal naive, robust STL + AR), a
 feature-based direct multi-horizon model (quantile gradient boosting), four
 PyTorch quantile forecasters (LSTM, TCN, N-BEATS, PatchTST-style
-Transformer), a shared training loop, residual-quantile prediction intervals
-for point forecasters, and evaluation metrics (point + probabilistic).
+Transformer), a shared training loop, prediction intervals calibrated on
+validation data, and evaluation metrics (point + probabilistic).
 
 Conventions used throughout:
   * A forecast *origin* `p` is the integer position of the last observed
@@ -140,7 +140,18 @@ def origin_positions(index: pd.DatetimeIndex, first: str, last: str, every_hours
     """Integer positions of forecast origins from `first` to `last`
     (inclusive), one every `every_hours` hours."""
     stamps = pd.date_range(first, last, freq=f"{every_hours}h")
-    return index.get_indexer(stamps)
+    positions = index.get_indexer(stamps)
+    if (positions < 0).any():
+        raise ValueError(f"origins outside the data: {first} to {last} (data: {index[0]} to {index[-1]})")
+    return positions
+
+
+def _require_history(origins: np.ndarray, hours: int) -> None:
+    """Fail if an origin has fewer than `hours` observed hours up to and
+    including itself. Without this check, numpy would read the missing rows
+    from the *end* of the series, which is the future."""
+    if np.min(origins) + 1 < hours:
+        raise ValueError(f"every origin needs {hours} hours of history, but the first has {np.min(origins) + 1}")
 
 
 def build_window_tensors(
@@ -179,17 +190,18 @@ def seasonal_naive_forecast(y: np.ndarray, origins: np.ndarray, horizon: int = H
     """Same hour one season (week) earlier. Valid for horizon <= season,
     since every value it reads is then at or before the origin."""
     assert horizon <= season
+    _require_history(origins, season)
     return y[origins[:, None] + np.arange(1, horizon + 1) - season]
 
 
-def _stl_ar_single(history: np.ndarray, horizon: int, period: int, ar_lags: int, outer_iter: int) -> np.ndarray:
-    model = STLForecast(history, AutoReg, model_kwargs=dict(lags=ar_lags, trend="c"), period=period, robust=True)
-    return np.asarray(model.fit(outer_iter=outer_iter).forecast(horizon))
+def _stl_ar_single(history: np.ndarray, horizon: int, period: int, ar_lags: int, outer_iter: int, robust: bool) -> np.ndarray:
+    model = STLForecast(history, AutoReg, model_kwargs=dict(lags=ar_lags, trend="c"), period=period, robust=robust)
+    return np.asarray(model.fit(outer_iter=outer_iter if robust else 0).forecast(horizon))
 
 
 def stl_ar_forecast(
     log_y: np.ndarray, origins: np.ndarray, horizon: int = HORIZON, window: int = 8 * 168,
-    period: int = 168, ar_lags: int = 2, outer_iter: int = 2, n_jobs: int = 4,
+    period: int = 168, ar_lags: int = 2, outer_iter: int = 2, robust: bool = True, n_jobs: int = 4,
 ) -> np.ndarray:
     """Robust STL decomposition (weekly period) + AR model on the
     seasonally-adjusted series, refit from scratch at every origin on the
@@ -198,12 +210,13 @@ def stl_ar_forecast(
     statsmodels' `STLForecast` forecasts the seasonal component by repeating
     its last cycle, and forecasts the trend + remainder with the AR model.
     `robust=True` down-weights outliers (holidays, storms) when estimating
-    the seasonal shape; two outer robustness iterations recover nearly all
-    of the full default's accuracy at a fraction of the cost. Origins are
-    independent, so they are fit in parallel.
+    the seasonal shape, in `outer_iter` rounds. The defaults were compared on
+    the validation period (see the notebook). Origins are independent, so
+    they are fit in parallel.
     """
+    _require_history(origins, window)
     forecasts = Parallel(n_jobs=n_jobs)(
-        delayed(_stl_ar_single)(log_y[p - window + 1 : p + 1], horizon, period, ar_lags, outer_iter) for p in origins
+        delayed(_stl_ar_single)(log_y[p - window + 1 : p + 1], horizon, period, ar_lags, outer_iter, robust) for p in origins
     )
     return np.vstack(forecasts)
 
@@ -221,6 +234,7 @@ def build_direct_features(df: pd.DataFrame, log_y: np.ndarray, origins: np.ndarr
     Level features (`last_obs`, `mean_24h`, `mean_168h`) are anchored at the
     origin, and calendar features are read at the target hour (known future).
     """
+    _require_history(origins, 336)
     n = len(origins)
     h = np.tile(np.arange(1, horizon + 1), n)
     p = np.repeat(origins, horizon)
@@ -297,14 +311,21 @@ class InstanceNormForecaster(nn.Module):
     Each lookback window of `log1p(count)` is standardized by its own mean
     and std before entering the network, and the network's output is
     de-standardized with the same statistics. The network therefore models
-    *shape* relative to recent level, which makes it robust to the strong
-    year-over-year growth in this series (test-period demand is above
-    anything in the training period).
+    *shape* relative to the recent level, which moves a lot in this series
+    (seasons and year-over-year growth).
+
+    Setting `fixed_stats = (mean, std)` on a model replaces the per-window
+    statistics with those constants, to test what the normalization is worth.
     """
 
+    fixed_stats: tuple[float, float] | None = None
+
     def forward(self, y_past, past_cov, future_cov):
-        mean = y_past.mean(dim=1, keepdim=True)
-        std = y_past.std(dim=1, keepdim=True).clamp_min(1e-3)
+        if self.fixed_stats is not None:
+            mean, std = (torch.full_like(y_past[:, :1], value) for value in self.fixed_stats)
+        else:
+            mean = y_past.mean(dim=1, keepdim=True)
+            std = y_past.std(dim=1, keepdim=True).clamp_min(1e-3)
         out = self.forward_normalized((y_past - mean) / std, past_cov, future_cov)
         return out * std.unsqueeze(-1) + mean.unsqueeze(-1)
 
@@ -408,8 +429,6 @@ class NBeatsForecaster(InstanceNormForecaster):
 
     Deliberately kept *univariate*, as in the original paper: it sees only
     the target history and ignores every covariate, including holidays.
-    Comparing it with the covariate-aware models isolates what the calendar
-    inputs are worth.
     """
 
     def __init__(self, lookback: int = LOOKBACK, horizon: int = HORIZON, n_blocks: int = 4, width: int = 256, n_layers: int = 4):
@@ -488,13 +507,13 @@ def train_forecaster(model, train_loader, val_loader, device, max_epochs: int = 
     best-validation weights are restored before returning."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     history = {"train_loss": [], "val_loss": []}
-    best_loss, best_state, bad_epochs = float("inf"), None, 0
+    best_loss, best_state, best_epoch, bad_epochs = float("inf"), None, 0, 0
     start = time.perf_counter()
     for epoch in range(1, max_epochs + 1):
         history["train_loss"].append(_run_epoch(model, train_loader, device, optimizer))
         history["val_loss"].append(_run_epoch(model, val_loader, device))
         if history["val_loss"][-1] < best_loss - 1e-5:
-            best_loss, bad_epochs = history["val_loss"][-1], 0
+            best_loss, best_epoch, bad_epochs = history["val_loss"][-1], epoch, 0
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         else:
             bad_epochs += 1
@@ -502,8 +521,10 @@ def train_forecaster(model, train_loader, val_loader, device, max_epochs: int = 
             print(f"  epoch {epoch:3d}  train {history['train_loss'][-1]:.4f}  val {history['val_loss'][-1]:.4f}")
         if bad_epochs >= patience:
             break
+    if best_state is None:
+        raise RuntimeError("training failed: the validation loss was never a finite number")
     model.load_state_dict(best_state)
-    history["best_epoch"] = int(np.argmin(history["val_loss"])) + 1
+    history["best_epoch"] = best_epoch  # the epoch whose weights were restored
     history["epochs_run"] = len(history["val_loss"])
     history["train_seconds"] = time.perf_counter() - start
     return history
@@ -522,7 +543,7 @@ def predict_quantiles(model, dataset: TensorDataset, device, batch_size: int = 1
 
 
 # ---------------------------------------------------------------------------
-# Prediction intervals for point forecasters
+# Prediction intervals calibrated on validation data
 # ---------------------------------------------------------------------------
 
 def fit_residual_quantiles(log_true: np.ndarray, log_pred: np.ndarray, mask: np.ndarray, quantiles=QUANTILES) -> np.ndarray:
@@ -542,15 +563,34 @@ def apply_residual_quantiles(log_pred: np.ndarray, offsets: np.ndarray) -> np.nd
     return log_pred[..., None] + offsets[None, :, :]
 
 
+def recalibrate_quantiles(
+    log_q: np.ndarray, cal_log_q: np.ndarray, cal_log_true: np.ndarray, cal_mask: np.ndarray, quantiles=QUANTILES,
+) -> np.ndarray:
+    """Correct a quantile model whose outer quantiles are too narrow or too
+    wide, using data it was not trained on (as in conformalized quantile
+    regression). Each outer quantile is shifted by one constant, chosen so
+    that on the calibration set the right share of outcomes falls below it.
+    The median is left alone, so point accuracy does not change.
+    log_q: [N, H, Q] to correct; cal_*: the same model on the calibration set."""
+    keep = cal_mask > 0
+    shifted = log_q.copy()
+    for j, q in enumerate(quantiles):
+        if q != 0.5:
+            shifted[..., j] += np.quantile((cal_log_true - cal_log_q[..., j])[keep], q)
+    return np.sort(shifted, axis=-1)
+
+
 # ---------------------------------------------------------------------------
 # Metrics (point metrics via sklearn.metrics; WAPE, MASE, pinball and
 # interval metrics hand-written)
 # ---------------------------------------------------------------------------
 
-def mase_scale(y_train: np.ndarray, season: int = 168) -> float:
+def mase_scale(y_train: np.ndarray, mask: np.ndarray, season: int = 168) -> float:
     """In-sample MAE of the weekly seasonal-naive forecast on the training
-    period: the denominator of MASE."""
-    return float(np.mean(np.abs(y_train[season:] - y_train[:-season])))
+    period: the denominator of MASE. Pairs that involve a filled-in outage
+    hour (`mask` 0) are left out, as in every other metric."""
+    keep = (mask[season:] > 0) & (mask[:-season] > 0)
+    return float(np.mean(np.abs(y_train[season:] - y_train[:-season])[keep]))
 
 
 def to_counts(log_quantiles: np.ndarray) -> np.ndarray:
