@@ -12,3 +12,4 @@ venv/
 /2statistical-forecasting-comparison/README.md
 /3sequential-forecasting-foundations/README.md
 /4rnn-lstm-gru-sequence-classifier/README.md
+/5mini-transformer-language-model/README.md
